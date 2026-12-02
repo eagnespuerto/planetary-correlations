@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import time
 import urllib.error
 import urllib.parse
@@ -27,6 +28,12 @@ DATA = ROOT / "data"
 
 NASA_TAP = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
 GAIA_TAP = "https://gea.esac.esa.int/tap-server/tap/sync"
+GAIA_TABLES = "https://gea.esac.esa.int/tap-server/tap/tables"
+
+# Gaia release to query: "dr3" (default) or "dr4" (set GAIA_RELEASE=dr4). The ESA archive names
+# each release's schema gaia<release>, so DR3 stars live in gaiadr3.gaia_source.
+GAIA_RELEASE = os.environ.get("GAIA_RELEASE", "dr3").lower()
+GAIA_SOURCE = f"gaia{GAIA_RELEASE}.gaia_source"
 
 PLANET_COLS = [
     "pl_name", "hostname", "gaia_dr3_id", "sy_snum", "sy_pnum", "discoverymethod", "disc_year",
@@ -111,7 +118,7 @@ TILE_LEVEL, MAX_LEVEL = 1, 5
 
 def count_all_sky(cut):
     def count(lo, hi, level):
-        q = (f"SELECT t.b, COUNT(*) AS n FROM (SELECT FLOOR(bp_rp*20) AS b FROM gaiadr3.gaia_source "
+        q = (f"SELECT t.b, COUNT(*) AS n FROM (SELECT FLOOR(bp_rp*20) AS b FROM {GAIA_SOURCE} "
              f"WHERE source_id >= {lo} AND source_id < {hi} AND {QUALITY} AND {cut}) AS t GROUP BY t.b")
         try:
             return {str(int(float(r["b"]))): int(r["n"]) for r in tap(GAIA_TAP, q, lang="ADQL", retries=4)}
@@ -172,9 +179,12 @@ def fetch_planets():
 
 
 def census_key():
-    """Fingerprint of the census definition. Gaia DR3 is a fixed release, so star counts only
-    need re-querying when the cuts change; the scheduled refresh reuses them otherwise."""
-    spec = json.dumps({"cuts": STAGE_CUTS, "quality": QUALITY, "bin": 20}, sort_keys=True)
+    """Fingerprint of the census definition. A Gaia release is fixed, so star counts only need
+    re-querying when the cuts or the release change; the scheduled refresh reuses them otherwise."""
+    spec = {"cuts": STAGE_CUTS, "quality": QUALITY, "bin": 20}
+    if GAIA_RELEASE != "dr3":  # leave the DR3 fingerprint unchanged so cached DR3 counts stay valid
+        spec["release"] = GAIA_RELEASE
+    spec = json.dumps(spec, sort_keys=True)
     return hashlib.sha1(spec.encode()).hexdigest()[:12]
 
 
@@ -184,7 +194,7 @@ def fetch_hosts(ids):
     for k in range(0, len(ids), 800):
         chunk = ",".join(ids[k:k + 800])
         q = (f"SELECT source_id, bp_rp, parallax, parallax_over_error, phot_g_mean_mag, phot_bp_rp_excess_factor "
-             f"FROM gaiadr3.gaia_source WHERE source_id IN ({chunk})")
+             f"FROM {GAIA_SOURCE} WHERE source_id IN ({chunk})")
         for r in tap(GAIA_TAP, q, lang="ADQL"):
             bp_rp, plx, poe, g, exc = (num(r[c]) for c in (
                 "bp_rp", "parallax", "parallax_over_error", "phot_g_mean_mag", "phot_bp_rp_excess_factor"))
@@ -194,6 +204,15 @@ def fetch_hosts(ids):
             hosts[r["source_id"]] = [None if bp_rp is None else round(bp_rp, 4),
                                      None if plx is None else round(plx, 3), stage]
     return hosts
+
+
+def check_release():
+    """Fail early and clearly if the chosen Gaia release is not served by the archive yet."""
+    with urllib.request.urlopen(GAIA_TABLES, timeout=120) as r:
+        tables = r.read().decode("utf-8", "replace")
+    if f"<name>{GAIA_SOURCE}</name>" not in tables:
+        raise SystemExit(f"{GAIA_SOURCE} is not in the Gaia archive's table list yet; "
+                         f"leave GAIA_RELEASE unset to use DR3.")
 
 
 def fetch_census(gaia_ids):
@@ -216,7 +235,7 @@ def fetch_census(gaia_ids):
             if d == "all":
                 counts = count_all_sky(cut)
             else:
-                q = (f"SELECT t.b, COUNT(*) AS n FROM (SELECT FLOOR(bp_rp*20) AS b FROM gaiadr3.gaia_source "
+                q = (f"SELECT t.b, COUNT(*) AS n FROM (SELECT FLOOR(bp_rp*20) AS b FROM {GAIA_SOURCE} "
                      f"WHERE parallax>{1000 / d} AND {QUALITY} AND {cut}) AS t GROUP BY t.b ORDER BY t.b")
                 counts = {str(int(float(r["b"]))): int(r["n"]) for r in tap(GAIA_TAP, q, lang="ADQL")}
             census["distances"][str(d)][stage] = counts
@@ -232,8 +251,8 @@ def fetch_census(gaia_ids):
     print(f"gaia hosts: {len(hosts)} reused, {len(new_ids)} to query")
     try:
         hosts.update(fetch_hosts(new_ids))
-    except (urllib.error.URLError, OSError) as e:
-        # Gaia unreachable: keep the cached hosts and refresh the planets anyway. The missed
+    except (urllib.error.URLError, OSError, RuntimeError) as e:
+        # Gaia unreachable or refusing (e.g. HTTP 429 "queue full" comes back as an HTML page): keep the cached hosts and refresh the planets anyway. The missed
         # hosts are still "new" next run, so they are filled in once the archive is back.
         print(f"WARNING: Gaia archive unreachable ({e}); {len(new_ids)} new hosts missed in the census.")
     print(f"gaia hosts: {len(hosts)}; by stage: "
@@ -244,10 +263,16 @@ def fetch_census(gaia_ids):
 
 def main():
     DATA.mkdir(exist_ok=True)
+    if GAIA_RELEASE != "dr3":
+        check_release()
+        # NASA's gaia_dr3_id column holds DR3 source IDs. DR4 IDs are not guaranteed identical,
+        # so host stars need the DR3->DR4 cross-match table before they can be looked up.
+        raise SystemExit(f"{GAIA_RELEASE.upper()} census is available, but host lookup needs the "
+                         f"DR3->{GAIA_RELEASE.upper()} cross-match, which is not implemented yet.")
     planets = fetch_planets()
     census = fetch_census(planets["gaia_dr3_id"])
     meta = {"fetched": date.today().isoformat(),
-            "sources": ["NASA Exoplanet Archive pscomppars", "Gaia DR3 gaia_source (ESA)"]}
+            "sources": ["NASA Exoplanet Archive pscomppars", f"Gaia {GAIA_RELEASE.upper()} gaia_source (ESA)"]}
     (DATA / "planets.json").write_text(json.dumps({"meta": meta, "cols": planets}, separators=(",", ":")))
     (DATA / "census.json").write_text(json.dumps({"meta": meta, **census}, separators=(",", ":")))
     print("wrote data/planets.json, data/census.json")
