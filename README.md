@@ -35,6 +35,8 @@ Gaia DR3 is a fixed release, so the star counts are cached in `census.json` unde
 python scripts/fetch_data.py
 ```
 
+The Gaia release defaults to DR3. `GAIA_RELEASE=dr4` is the start of DR4 support: it checks that `gaiadr4.gaia_source` is served, then stops, because host stars still need the DR3→DR4 cross-match (`gaiadr4.dr3_neighbourhood`) and the DR4 column names have not been verified yet. If the Gaia archive refuses the host lookup (for example HTTP 429, queue full), the refresh keeps the cached hosts and still updates the planets.
+
 A GitHub Actions workflow (`.github/workflows/refresh-data.yml`) runs this on the 1st and 15th of each month. When the data has changed, it opens a pull request. You can also start it by hand from the Actions tab.
 
 ## Run locally
